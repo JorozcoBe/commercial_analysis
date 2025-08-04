@@ -1,0 +1,190 @@
+--Product vs OrderCount vs Avg Sale vs TotalSales
+SELECT
+  Product_imputed               AS Product,
+  COUNT(*)                      AS OrderCount,
+  AVG(SalesAmount)              AS AvgSale,
+  SUM(SalesAmount)              AS TotalSales
+FROM [mydb].[dbo].df_clean
+GROUP BY Product_imputed
+ORDER BY AvgSale DESC, OrderCount ASC;
+
+--Geography, client, number of order per region and total sales
+Select
+Geography, 
+count (DISTINCT client) as client,
+count (*) as NumberofOrder,
+SUM(SalesAmount) as TotalSales
+FROM [mydb].[dbo].df_clean
+GROUP BY Geography
+ORDER BY TotalSales DESC, NumberofOrder ASC, client;
+
+--Tenure Analysis:
+WITH TenureCohorts AS (
+  SELECT
+    Client,
+    YearsAsClient,
+    SalesAmount,
+    DiscountApplied,
+    NumberOfEmployees,
+    Satisfaction_imputed,
+
+    -- 1/0 for repeat buys
+    CASE 
+      WHEN RepeatPurchase = 'Yes' THEN 1 
+      ELSE 0 
+    END AS IsRepeatPurchase,
+
+    -- map High/Medium/Low churn to numbers (you can tweak these scores)
+    CASE 
+      WHEN Churn_imputed = 'High'   THEN 1
+      WHEN Churn_imputed = 'Medium' THEN 0.5
+      WHEN Churn_imputed = 'Low'    THEN 0
+      ELSE NULL
+    END AS ChurnRiskScore,
+
+    -- tenure buckets
+    CASE
+      WHEN YearsAsClient BETWEEN 0 AND 1   THEN '0–1 yr'
+      WHEN YearsAsClient BETWEEN 2 AND 5   THEN '2–5 yrs'
+      WHEN YearsAsClient BETWEEN 6 AND 10  THEN '6–10 yrs'
+      ELSE '11+ yrs'
+    END AS CohortBucket
+
+  FROM [mydb].[dbo].df_clean
+)  -- end CTE
+
+SELECT
+  CohortBucket,
+  COUNT(DISTINCT Client)           AS NumClients,
+  SUM(SalesAmount)                 AS TotalSalesAmount,
+  ROUND(AVG(SalesAmount), 2)       AS AvgSalesAmount,
+  ROUND(AVG(DiscountApplied), 2)   AS AvgDiscountPct,
+  ROUND(AVG(Satisfaction_imputed),2) AS AvgSatisfaction,
+  ROUND(AVG(NumberOfEmployees),0)  AS AvgNumEmployees,
+  ROUND(AVG(IsRepeatPurchase)*100,1) AS RepeatRatePct,
+  ROUND(AVG(ChurnRiskScore)*100,1)   AS AvgChurnRiskPct
+FROM TenureCohorts
+GROUP BY CohortBucket
+ORDER BY 
+  CASE CohortBucket
+    WHEN '0–1 yr'   THEN 1
+    WHEN '2–5 yrs'  THEN 2
+    WHEN '6–10 yrs' THEN 3
+    ELSE 4
+  END;
+
+--RFM
+
+-- 0. set your reference date (snapshot)
+DECLARE @SnapshotDate DATE = CAST(GETDATE() AS DATE);
+
+-- 1. compute raw RFM metrics per client
+WITH RFM_Raw AS (
+  SELECT
+    [Client]                AS ClientID,
+    DATEDIFF(
+      DAY,
+      MAX([PurchaseDate]),
+      @SnapshotDate
+    )                      AS Recency,
+    COUNT(*)               AS Frequency,
+    SUM([SalesAmount])    AS Monetary
+  FROM [mydb].[dbo].df_clean
+  GROUP BY [Client]
+),
+
+-- 2. score each metric into quintiles
+RFM_Scored AS (
+  SELECT
+    ClientID,
+    Recency,
+    NTILE(5) OVER (ORDER BY Recency ASC)     AS R_Score,   -- smaller days = better recency
+    Frequency,
+    NTILE(5) OVER (ORDER BY Frequency DESC)  AS F_Score,
+    Monetary,
+    NTILE(5) OVER (ORDER BY Monetary DESC)   AS M_Score
+  FROM RFM_Raw
+)
+
+-- 3. assemble final RFM segment
+SELECT
+  ClientID,
+  Recency,
+  R_Score,
+  Frequency,
+  F_Score,
+  Monetary,
+  M_Score,
+  CONCAT(R_Score, F_Score, M_Score) AS RFM_Segment
+FROM RFM_Scored
+ORDER BY RFM_Segment DESC;
+
+--Crosselling:
+SELECT
+    A.Product_imputed AS ProductA,
+    B.Product_imputed AS ProductB,
+    COUNT(DISTINCT A.Client) AS CoPurchaseCount
+FROM [mydb].[dbo].[df_clean]
+     AS A
+    INNER JOIN [mydb].[dbo].df_clean AS B
+        ON A.Client = B.Client
+       AND A.Product_imputed <> B.Product_imputed
+GROUP BY
+    A.Product_imputed,
+    B.Product_imputed
+ORDER BY
+    CoPurchaseCount DESC;
+
+Segment with high potential for growth
+SELECT
+  Segment_imputed AS Segment,
+
+  -- churn counts
+  SUM(CASE WHEN Churn_imputed = 'low'    THEN 1 ELSE 0 END) AS LowChurnCust,
+  SUM(CASE WHEN Churn_imputed = 'medium' THEN 1 ELSE 0 END) AS MediumChurnCust,
+  SUM(CASE WHEN Churn_imputed = 'high'   THEN 1 ELSE 0 END) AS HighChurnCust,
+
+  -- client counts
+  COUNT(DISTINCT Client) AS DistinctClientCount,
+
+  -- revenue by segment
+  SUM(SalesAmount)       AS TotalSalesAmount,
+  AVG(SalesAmount)       AS AvgSalesPerTransaction
+
+FROM [mydb].[dbo].df_clean
+GROUP BY Segment_imputed
+HAVING
+  SUM(CASE WHEN Churn_imputed = 'low' THEN 1 ELSE 0 END)
+  > SUM(CASE WHEN Churn_imputed IN ('medium','high') THEN 1 ELSE 0 END)
+ORDER BY LowChurnCust DESC;
+
+--% low churn
+WITH SegmentChurn AS (
+  SELECT
+    Segment_imputed,
+    COUNT(*)                            AS TotalCust,
+    SUM(CASE WHEN Churn_imputed = 'low' THEN 1 ELSE 0 END)   AS LowChurnCust
+  FROM [mydb].[dbo].df_clean
+  GROUP BY Segment_imputed
+)
+SELECT
+  Segment_imputed                  AS Segment,
+  LowChurnCust * 1.0 / TotalCust    AS PctLowChurn
+FROM SegmentChurn
+ORDER BY PctLowChurn DESC;
+
+SELECT
+  MarketingEngagement           AS EngagementLevel,
+  COUNT(*)                      AS InteractionCount,
+  SUM(SalesAmount)                  AS TotalSalesAmount,
+  AVG(DiscountApplied)          AS AvgDiscountPct,
+  AVG(
+    CASE 
+      WHEN RepeatPurchase = 'Yes' THEN CAST(1 AS DECIMAL(5,2))
+      ELSE CAST(0 AS DECIMAL(5,2))
+    END
+  )                             AS RepeatPurchaseRate
+FROM [mydb].[dbo].[df_clean]
+GROUP BY MarketingEngagement
+ORDER BY TotalSalesAmount DESC;
+
